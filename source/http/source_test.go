@@ -2,8 +2,10 @@ package http
 
 import (
 	"context"
+	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/containerd/containerd/content/local"
@@ -284,6 +286,82 @@ func TestHTTPChecksum(t *testing.T) {
 	ref = nil
 }
 
+func TestHTTPFilenameTraversal(t *testing.T) {
+	t.Parallel()
+	ctx := context.TODO()
+
+	tmpdir := t.TempDir()
+	hs, err := newHTTPSourceInDir(t, tmpdir)
+	require.NoError(t, err)
+
+	resp := httpserver.Response{
+		Etag:    identity.NewID(),
+		Content: []byte("content1"),
+	}
+	server := httpserver.NewTestServer(map[string]httpserver.Response{
+		"/foo": resp,
+	})
+	defer server.Close()
+
+	id := &HTTPIdentifier{URL: server.URL + "/foo", Filename: "../../../escaped"}
+
+	h, err := hs.Resolve(ctx, id, nil, nil)
+	require.NoError(t, err)
+
+	_, _, _, _, err = h.CacheKey(ctx, nil, 0)
+	require.NoError(t, err)
+
+	ref, err := h.Snapshot(ctx, nil)
+	require.NoError(t, err)
+	defer func() {
+		if ref != nil {
+			ref.Release(context.TODO())
+			ref = nil
+		}
+	}()
+
+	dt, err := readFile(ctx, ref, "escaped")
+	require.NoError(t, err)
+	require.Equal(t, []byte("content1"), dt)
+
+	// the downloaded file must not have been written outside of the snapshot
+	snapshotsDir := filepath.Join(tmpdir, "snapshots")
+	err = filepath.Walk(tmpdir, func(p string, fi os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if fi.Name() == "escaped" {
+			rel, err := filepath.Rel(snapshotsDir, p)
+			require.NoError(t, err)
+			require.True(t, filepath.IsLocal(rel), "file written outside of snapshot dir: %s", p)
+		}
+		return nil
+	})
+	require.NoError(t, err)
+
+	ref.Release(context.TODO())
+	ref = nil
+}
+
+func TestHTTPGetFileNameTraversal(t *testing.T) {
+	t.Parallel()
+
+	require.Equal(t, "escaped", getFileName("http://example.com/foo", "../../../escaped", nil))
+	require.Equal(t, "passwd", getFileName("http://example.com/foo", "/etc/passwd", nil))
+	require.Equal(t, "download", getFileName("http://example.com/foo", "..", nil))
+	require.Equal(t, "download", getFileName("http://example.com/foo/%2E%2E", "", nil))
+	require.Equal(t, "download", getFileName("http://example.com/foo/a%0Ab", "", nil))
+
+	resp := &http.Response{Header: http.Header{}}
+	resp.Header.Set("Content-Disposition", `attachment; filename="../../escaped"`)
+	require.Equal(t, "escaped", getFileName("http://example.com/foo", "", resp))
+
+	if runtime.GOOS == "windows" {
+		require.Equal(t, "escaped", getFileName("http://example.com/foo", "..\\..\\..\\escaped", nil))
+		require.Equal(t, "escaped", getFileName("http://example.com/foo/..%5C..%5Cescaped", "", nil))
+	}
+}
+
 func readFile(ctx context.Context, ref cache.ImmutableRef, fp string) ([]byte, error) {
 	mount, err := ref.Mount(ctx, true, nil)
 	if err != nil {
@@ -307,8 +385,10 @@ func readFile(ctx context.Context, ref cache.ImmutableRef, fp string) ([]byte, e
 }
 
 func newHTTPSource(t *testing.T) (source.Source, error) {
-	tmpdir := t.TempDir()
+	return newHTTPSourceInDir(t, t.TempDir())
+}
 
+func newHTTPSourceInDir(t *testing.T, tmpdir string) (source.Source, error) {
 	snapshotter, err := native.NewSnapshotter(filepath.Join(tmpdir, "snapshots"))
 	if err != nil {
 		return nil, err
